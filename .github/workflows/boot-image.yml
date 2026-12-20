@@ -1,0 +1,73 @@
+name: boot-image
+# Builds the boot shim, takes the kernel from the newest successful kernel build
+# (xnu-rosy-v8) and packs a fastboot-bootable image: boot-rosy.img.
+on:
+  workflow_run:
+    workflows: ["xnu-rosy-v8"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  image:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BOOTARGS: "debug=0xc serial=3 cpus=1 keepsyms=1 rosytouch=0 rosyusb=0 rosykeys=0 rosylog=0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the newest rosy-shim zip
+        run: |
+          set -e
+          z=$(ls rosy-shim*.zip 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$z" ]; then echo "::error::no rosy-shim*.zip in the repo root"; exit 1; fi
+          echo "using $z"
+          rm -rf shimsrc && mkdir shimsrc
+          python3 -m zipfile -e "$z" shimsrc
+          d=$(find shimsrc -maxdepth 3 -name Makefile -printf '%h\n' | head -n1)
+          if [ -z "$d" ]; then echo "::error::no Makefile in $z"; exit 1; fi
+          echo "SHIM_DIR=$d" >> "$GITHUB_ENV"
+
+      - name: Install cross toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Get the kernel from the newest successful xnu-rosy-v8 run
+        run: |
+          set -e
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            RID=${{ github.event.workflow_run.id }}
+          else
+            RID=$(gh run list --workflow xnu-rosy-v8.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          fi
+          if [ -z "$RID" ] || [ "$RID" = "null" ]; then echo "::error::no successful xnu-rosy-v8 run found"; exit 1; fi
+          echo "kernel from run $RID"
+          gh run download "$RID" -n xnu-kernel -D kdl
+          K=$(find kdl -name 'kernel.development.rosy' | head -n1)
+          if [ -z "$K" ]; then echo "::error::kernel.development.rosy not in the artifact"; ls -R kdl; exit 1; fi
+          ls -l "$K"
+          echo "KERNEL=$K" >> "$GITHUB_ENV"
+          echo "RUN_ID=$RID" >> "$GITHUB_ENV"
+
+      - name: Build the shim
+        run: make -C "$SHIM_DIR"
+
+      - name: Device tree, payload and boot image
+        run: |
+          set -e
+          mkdir -p out
+          python3 "$SHIM_DIR/tools/mkadt_rosy.py" out/rosy.adt
+          python3 "$SHIM_DIR/tools/mkpayload_rosy.py" "$KERNEL" out/rosy.adt out/payload.bin --cmdline "$BOOTARGS" | tee out/payload.txt
+          python3 "$SHIM_DIR/tools/pack.py" "$SHIM_DIR/out/shim.bin" out/boot-rosy.img --ramdisk out/payload.bin
+          ls -l out
+          { echo '### boot-rosy.img'; echo "kernel from run $RUN_ID"; echo '```'; head -20 out/payload.txt; ls -l out/boot-rosy.img; sha256sum out/boot-rosy.img; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-rosy
+          path: out/boot-rosy.img
